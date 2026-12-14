@@ -23,6 +23,7 @@ param; desça e elas voltam. Ao soltar, uma mola termina o movimento na direçã
 - **Animação sincronizada com a tela**, inclusive em monitores de 120 Hz ou mais.
 - **Cartões com cantos arredondados e sombra**, no estilo do Windows 11.
 - **Título da janela no hover**, com fade suave.
+- **Áreas de trabalho no topo**, no estilo Spaces do Mac: miniaturas com o papel de parede e as janelas de cada área. Clique para trocar ou no **+** para criar uma nova.
 - **Configurações**: sensibilidade do gesto, velocidade da animação, títulos e iniciar com o Windows.
 
 ## Requisitos
@@ -62,6 +63,7 @@ Os gestos de quatro dedos do Windows (trocar de área de trabalho) continuam fun
 ## Limitações conhecidas
 
 - Mostra as janelas do monitor principal e da área de trabalho atual.
+- Não dá para arrastar janelas entre áreas de trabalho (o Windows não permite isso a outros programas); use Win+Tab para isso.
 - Janelas minimizadas não aparecem.
 
 ## Compilar a partir do código

@@ -76,7 +76,7 @@ internal abstract class FluidWindow : Form
         Icon = Theme.AppIcon(32);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false; MinimizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
+        StartPosition = FormStartPosition.Manual;   // centered in OnLoad, once the content has set the size
         BackColor = Theme.Page;
         Font = Theme.Body(9.5f);
         Controls.Add(Content);
@@ -86,6 +86,20 @@ internal abstract class FluidWindow : Form
     protected float S => DeviceDpi / 96f;
 
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.StyleWindow(this); }
+
+    // The window sizes itself to its content during layout, after Windows would have centered it:
+    // center it here, on the screen with the mouse (where the tray icon was clicked).
+    private bool _placed;
+
+    protected override void OnLoad(EventArgs e) { base.OnLoad(e); PerformLayout(); Center(); }
+    protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); if (!_placed) Center(); }
+    protected override void OnShown(EventArgs e) { base.OnShown(e); Center(); _placed = true; }
+
+    private void Center()
+    {
+        var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2);
+    }
 
     protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (e.KeyCode == Keys.Escape) Close(); }
 

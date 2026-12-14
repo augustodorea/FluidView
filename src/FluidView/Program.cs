@@ -13,6 +13,9 @@ internal static class Program
             // Development aid: save pictures of the Settings and About windows, then quit.
             ApplicationConfiguration.Initialize();
             string dir = args.SkipWhile(a => a != "--snapshot").Skip(1).FirstOrDefault() ?? Path.GetTempPath();
+            using (var ov = new Overlay())
+            using (var strip = ov.SnapshotSpaces())
+                strip.Save(Path.Combine(dir, "fluidview-spaces.png"));
             var snapMenu = BuildMenu(() => { });
             snapMenu.Popup(new Point(Screen.PrimaryScreen!.WorkingArea.Right - 200, Screen.PrimaryScreen.WorkingArea.Bottom));
             foreach (var (name, form) in new (string, Form)[] { ("menu", snapMenu), ("settings", SettingsForm.CreateForSnapshot()), ("about", AboutForm.CreateForSnapshot()) })
@@ -23,6 +26,7 @@ internal static class Program
                 using var bmp = new Bitmap(form.Width, form.Height);
                 form.DrawToBitmap(bmp, new Rectangle(Point.Empty, form.Size));
                 bmp.Save(Path.Combine(dir, $"fluidview-{name}.png"));
+                File.AppendAllText(Path.Combine(dir, "fluidview-bounds.txt"), $"{name}: {form.Bounds} tela {Screen.FromControl(form).WorkingArea}\n");
                 form.Close();
             }
             return;

@@ -43,10 +43,15 @@ internal sealed class Card : NativeWindow, IDisposable
         SetBorder(false);
     }
 
-    public void SetBorder(bool highlighted)
+    public void SetBorder(bool highlighted) => SetBorder(highlighted, 1);
+
+    /// <summary><paramref name="amount"/> 0..1 fades the edge in from the dim background color.</summary>
+    public void SetBorder(bool highlighted, double amount)
     {
         // COLORREF 0x00BBGGRR. A light, slightly blue edge when hovered; a faint one otherwise.
-        int color = highlighted ? 0x00FFE0C8 : 0x00505050;
+        int to = highlighted ? 0x00FFE0C8 : 0x00505050, from = 0x00262626;
+        int Mix(int shift) => (int)Math.Round(((from >> shift) & 0xFF) + ((((to >> shift) & 0xFF) - ((from >> shift) & 0xFF)) * Math.Clamp(amount, 0, 1))) << shift;
+        int color = Mix(0) | Mix(8) | Mix(16);
         DwmSetWindowAttribute(Handle, DWMWA_BORDER_COLOR, ref color, sizeof(int));
     }
 
@@ -88,6 +93,12 @@ internal sealed class Overlay : Form
     // and drops frames. So the grid moves as overlay thumbnails, and the cards take over only at rest.
     private bool _cardsShown;
 
+    // When the grid comes to rest the square thumbnails fade out over the rounded cards beneath them,
+    // so the corners soften into curves instead of snapping. 1 = thumbnails fully over the cards.
+    private double _cornerFade = 1;
+    private bool _cornerAnimating;
+    private const double CornerFadeSeconds = 0.22;
+
     private readonly List<Item> _items = new();
     private IntPtr _desktopThumb;
     private Rectangle _area;            // working area of the primary screen, in screen pixels
@@ -112,6 +123,13 @@ internal sealed class Overlay : Form
     private double _worstFrame, _workTotal;
 
     private const double HoverScale = 0.045;   // hovered window grows by 4.5 %
+
+    // Desktops strip across the top (Mission Control's Spaces bar).
+    private SpacesBar? _spaces;
+    private int _reserve;                       // height kept free at the top for the strip
+    private int _currentDesktop;
+    private Action? _afterClose;                // switch or add a desktop once the windows are home
+    private readonly List<Bitmap> _icons = new();
 
     public Overlay()
     {
@@ -156,6 +174,8 @@ internal sealed class Overlay : Form
         if (!Visible) Show();          // ShowWithoutActivation keeps the current app focused until a click
         SetWindowPos(Handle, HWND_TOPMOST, _area.Left, _area.Top, _area.Width, _area.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
+        float scale = DeviceDpi / 96f;
+        _reserve = SpacesBar.ReservedHeight(_area, scale);
         var targets = GridLayout(windows.Select(w => w.Bounds).ToList());
         // EnumWindows lists top-most first; create bottom-most first so the stacking matches the screen.
         for (int i = windows.Count - 1; i >= 0; i--)
@@ -177,6 +197,21 @@ internal sealed class Overlay : Form
         _labelOpacity = _labelTarget = 0;
         _labelFor = null;
 
+        if (_spaces == null)
+        {
+            _spaces = new SpacesBar(Handle);
+            _spaces.DesktopClicked += i =>
+            {
+                int steps = i - _currentDesktop;
+                if (steps != 0) _afterClose = () => VirtualDesktops.Switch(steps);
+                Settle(0, 0, fast: true);
+            };
+            _spaces.AddClicked += () => { _afterClose = VirtualDesktops.Add; Settle(0, 0, fast: true); };
+        }
+        try { _spaces.Load(CollectDesktops(), _area, scale); }
+        catch (Exception ex) { Log?.Invoke("Areas de trabalho: " + ex.Message); }
+        _afterClose = null;
+
         _cardsShown = false;
         Apply();
         SetForegroundWindow(Handle);   // may be refused by Windows; clicks still work
@@ -187,13 +222,17 @@ internal sealed class Overlay : Form
         // At progress 0 every thumbnail sits exactly over its real window, so hiding the overlay changes nothing on screen.
         _labels?.SetOpacity(0);
         _labelOpacity = _labelTarget = 0; _labelAnimating = false; _labelFor = null;
+        _spaces?.Hide();
         Hide();
+        foreach (var b in _icons) b.Dispose();
+        _icons.Clear();
         if (_desktopThumb != IntPtr.Zero) { DwmUnregisterThumbnail(_desktopThumb); _desktopThumb = IntPtr.Zero; }
         foreach (var it in _items) { DwmUnregisterThumbnail(it.Thumb); it.Card.Dispose(); }
         _items.Clear();
         _cardsShown = false;
         Active = false;
-        _animating = _hoverAnimating = false;
+        _animating = _hoverAnimating = _cornerAnimating = false;
+        _cornerFade = 1;
         Progress = 0;
         if (_activateOnClose != IntPtr.Zero)
         {
@@ -201,6 +240,9 @@ internal sealed class Overlay : Form
             SetForegroundWindow(_activateOnClose);
             _activateOnClose = IntPtr.Zero;
         }
+        var then = _afterClose;
+        _afterClose = null;
+        then?.Invoke();
     }
 
     /// <summary>Follow the fingers directly (no animation).</summary>
@@ -229,12 +271,12 @@ internal sealed class Overlay : Form
 
     private void StartClock()
     {
-        if (!_animating && !_hoverAnimating) _lastTick = _clock.Elapsed.TotalSeconds - 1.0 / 120;
+        if (!_animating && !_hoverAnimating && !_labelAnimating && !_cornerAnimating) _lastTick = _clock.Elapsed.TotalSeconds - 1.0 / 120;
     }
 
     private void RunAnimation()
     {
-        while ((_animating || _hoverAnimating || _labelAnimating) && !PeekMessage(out _, IntPtr.Zero, 0, 0, 0))
+        while ((_animating || _hoverAnimating || _labelAnimating || _cornerAnimating) && !PeekMessage(out _, IntPtr.Zero, 0, 0, 0))
         {
             DwmFlush();   // wait for the next screen refresh: one step per frame at the display's rate
             double now = _clock.Elapsed.TotalSeconds;
@@ -273,6 +315,12 @@ internal sealed class Overlay : Form
                     else { it.Hover = h; moving = true; }
                 }
                 _hoverAnimating = moving;
+            }
+
+            if (_cornerAnimating)
+            {
+                _cornerFade = Math.Max(0, _cornerFade - dt * Settings.Current.Speed / CornerFadeSeconds);
+                if (_cornerFade == 0) _cornerAnimating = false;
             }
 
             if (_labelAnimating)
@@ -325,6 +373,8 @@ internal sealed class Overlay : Form
             DwmUpdateThumbnailProperties(_desktopThumb, ref props);
         }
 
+        _spaces?.Place(Math.Min(1, t));
+
         if (_items.Count == 0) return;
 
         // Grid at rest: rounded cards. Anything moving: overlay thumbnails, which cost nothing to move.
@@ -337,6 +387,11 @@ internal sealed class Overlay : Form
             if (it.Hover != 0) r = r.Grow(1 + HoverScale * it.Hover * Math.Min(1, p));
             rects[i] = new RECT((int)Math.Round(r.X), (int)Math.Round(r.Y), (int)Math.Round(r.X + r.W), (int)Math.Round(r.Y + r.H));
         }
+
+        if (showCards && !_cardsShown) { StartClock(); _cornerFade = 1; _cornerAnimating = true; }   // just came to rest: start softening
+        if (!showCards) { _cornerAnimating = false; _cornerFade = 1; }
+        if (showCards && _cornerAnimating)
+            foreach (var it in _items) it.Card.SetBorder(it == _hovered, 1 - _cornerFade);
 
         if (showCards)
         {
@@ -368,9 +423,10 @@ internal sealed class Overlay : Form
         {
             var props = new DWM_THUMBNAIL_PROPERTIES
             {
-                Flags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+                Flags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_OPACITY,
                 Destination = rects[i], Source = _items[i].Source,
-                Visible = showCards ? 0 : 1, SourceClientAreaOnly = 0,
+                Visible = showCards && _cornerFade <= 0 ? 0 : 1, SourceClientAreaOnly = 0,
+                Opacity = showCards ? (byte)Math.Round(255 * _cornerFade * _cornerFade * (3 - 2 * _cornerFade)) : (byte)255,
             };
             DwmUpdateThumbnailProperties(_items[i].Thumb, ref props);
         }
@@ -435,6 +491,7 @@ internal sealed class Overlay : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        _spaces?.ClearHover();
         if (!Active || (_animating && _target <= 0) || Progress < 0.9) return;
         SetHover(HitTest(e.X, e.Y));
     }
@@ -519,6 +576,86 @@ internal sealed class Overlay : Form
         return list;
     }
 
+    /// <summary>Development aid: the desktops strip as it would look now, over a dimmed background.</summary>
+    public Bitmap SnapshotSpaces()
+    {
+        _area = Screen.PrimaryScreen!.WorkingArea;
+        float scale = DeviceDpi / 96f;
+        _spaces ??= new SpacesBar(Handle);
+        _spaces.Load(CollectDesktops(), _area, scale);
+        using var strip = _spaces.Picture();
+        var bmp = new Bitmap(strip.Width, strip.Height + 20);
+        using var g = Graphics.FromImage(bmp);
+        g.Clear(Color.FromArgb(70, 74, 82));
+        g.DrawImage(strip, 0, 0);
+        _spaces.Hide();
+        return bmp;
+    }
+
+    /// <summary>Every desktop with the windows on it (windows on other desktops are cloaked but still listed).</summary>
+    private List<SpacesBar.Desktop> CollectDesktops()
+    {
+        var ids = VirtualDesktops.All();
+        var current = VirtualDesktops.Current();
+        if (ids.Count == 0) ids.Add(current);                 // never more than one desktop: the shell keeps no list
+        if (!ids.Contains(current)) current = ids[0];
+        _currentDesktop = ids.IndexOf(current);
+
+        var perDesktop = ids.ToDictionary(id => id, _ => new List<(RectangleF, Bitmap?)>());
+        IntPtr self = Handle;
+        var cls = new StringBuilder(64);
+        EnumWindows((h, _) =>
+        {
+            if (h == self || !IsWindowVisible(h) || IsIconic(h)) return true;
+            long ex = GetWindowLongPtr(h, GWL_EXSTYLE).ToInt64();
+            if ((ex & WS_EX_TOOLWINDOW) != 0 || (ex & WS_EX_NOACTIVATE) != 0) return true;
+            if (GetWindow(h, GW_OWNER) != IntPtr.Zero && (ex & WS_EX_APPWINDOW) == 0) return true;
+            if (GetWindowTextLength(h) == 0) return true;
+            cls.Clear(); GetClassName(h, cls, cls.Capacity);
+            if (cls.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") return true;
+
+            bool cloaked = DwmGetWindowAttribute(h, DWMWA_CLOAKED, out int c, sizeof(int)) == 0 && c != 0;
+            Guid desk = ids.Count == 1 ? ids[0] : VirtualDesktops.DesktopOf(h);
+            if (!perDesktop.TryGetValue(desk, out var list)) return true;          // pinned to all desktops, or unknown
+            if (cloaked && desk == current) return true;                         // hidden for another reason (suspended app)
+            if (cloaked && ids.Count == 1) return true;
+
+            if (DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, out RECT f, Marshal.SizeOf<RECT>()) != 0 && !GetWindowRect(h, out f)) return true;
+            if (f.Width < 50 || f.Height < 50) return true;
+            var icon = WindowIcon(h);
+            if (icon != null) _icons.Add(icon);
+            list.Add((new RectangleF(f.Left - _area.Left, f.Top - _area.Top, f.Width, f.Height), icon));
+            return true;
+        }, IntPtr.Zero);
+
+        var result = new List<SpacesBar.Desktop>();
+        for (int i = 0; i < ids.Count; i++)
+        {
+            var wins = perDesktop[ids[i]];
+            wins.Reverse();                                    // EnumWindows is top-most first; draw bottom-most first
+            result.Add(new SpacesBar.Desktop(ids[i], VirtualDesktops.Name(ids[i], i), VirtualDesktops.Wallpaper(ids[i]), wins, i == _currentDesktop));
+        }
+        return result;
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")] private static extern IntPtr GetClassLongPtr(IntPtr hwnd, int index);
+
+    private static Bitmap? WindowIcon(IntPtr h)
+    {
+        const uint WM_GETICON = 0x007F, SMTO_ABORTIFHUNG = 0x0002;
+        IntPtr icon = IntPtr.Zero;
+        foreach (int kind in new[] { 1, 2, 0 })   // ICON_BIG, ICON_SMALL2, ICON_SMALL
+        {
+            if (SendMessageTimeout(h, WM_GETICON, kind, IntPtr.Zero, SMTO_ABORTIFHUNG, 40, out icon) != IntPtr.Zero && icon != IntPtr.Zero) break;
+            icon = IntPtr.Zero;
+        }
+        if (icon == IntPtr.Zero) icon = GetClassLongPtr(h, -14);   // GCLP_HICON
+        if (icon == IntPtr.Zero) icon = GetClassLongPtr(h, -34);   // GCLP_HICONSM
+        if (icon == IntPtr.Zero) return null;
+        try { using var ic = Icon.FromHandle(icon); return ic.ToBitmap(); } catch { return null; }
+    }
+
     /// <summary>Grid that keeps each window's shape and makes the windows as large as possible.</summary>
     private List<RectD> GridLayout(List<Rectangle> sizes)
     {
@@ -527,7 +664,8 @@ internal sealed class Overlay : Form
         if (n == 0) return result;
 
         double margin = _area.Height * 0.07, gap = _area.Height * 0.045;
-        double W = _area.Width - 2 * margin, H = _area.Height - 2 * margin;
+        double top0 = Math.Max(margin, _reserve + margin * 0.35);   // below the desktops strip
+        double W = _area.Width - 2 * margin, H = _area.Height - top0 - margin;
 
         int bestCols = 1; double bestScore = -1;
         for (int cols = 1; cols <= n; cols++)
@@ -542,7 +680,7 @@ internal sealed class Overlay : Form
         int c0 = bestCols, r0 = (n + c0 - 1) / c0;
         double cellW = (W - gap * (c0 - 1)) / c0, cellH = (H - gap * (r0 - 1)) / r0;
         double gridH = r0 * cellH + (r0 - 1) * gap;
-        double top = margin + (H - gridH) / 2;
+        double top = top0 + (H - gridH) / 2;
         for (int i = 0; i < n; i++)
         {
             int row = i / c0, col = i % c0;
